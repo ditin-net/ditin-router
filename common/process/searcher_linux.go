@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -39,7 +40,12 @@ type linuxSearcher struct {
 }
 
 type uidProcessPaths struct {
-	entries map[uint32]string
+	entries map[uint32]processEntry
+}
+
+type processEntry struct {
+	pid  uint32
+	path string
 }
 
 func NewSearcher(config Config) (Searcher, error) {
@@ -85,11 +91,14 @@ func (s *linuxSearcher) FindProcessInfo(ctx context.Context, network string, sou
 	processInfo := &adapter.ConnectionOwner{
 		UserId: int32(uid),
 	}
-	processPath, err := s.findProcessPath(inode, uid)
+	entry, err := s.findProcessPath(inode, uid)
 	if err != nil {
 		s.logger.DebugContext(ctx, "find process path: ", err)
-	} else if !C.IsAndroid || !strings.HasPrefix(processPath, "/system/bin/app_process") {
-		processInfo.ProcessPath = processPath
+	} else {
+		processInfo.ProcessID = entry.pid
+		if !C.IsAndroid || !strings.HasPrefix(entry.path, "/system/bin/app_process") {
+			processInfo.ProcessPath = entry.path
+		}
 	}
 	if s.packageManager != nil {
 		appID := uid % 100000
@@ -132,7 +141,7 @@ func (s *linuxSearcher) resolveSocketByNetlink(network string, source netip.Addr
 // current uid of the process, so a socket created before a privilege drop
 // only appears under a scan of all users. On Android, netd chowns the DNS
 // sockets it opens on behalf of an app to the app's uid.
-func (s *linuxSearcher) findProcessPath(targetInode, uid uint32) (string, error) {
+func (s *linuxSearcher) findProcessPath(targetInode, uid uint32) (processEntry, error) {
 	scanUIDs := []uint32{uid}
 	if !C.IsAndroid {
 		scanUIDs = append(scanUIDs, processPathsAllUsers)
@@ -145,7 +154,7 @@ func (s *linuxSearcher) findProcessPath(targetInode, uid uint32) (string, error)
 		}
 		processPaths, err := buildProcessPaths(scanUID)
 		if err != nil {
-			return "", err
+			return processEntry{}, err
 		}
 		s.processPathCache.Add(scanUID, &uidProcessPaths{entries: processPaths})
 		processPath, found := processPaths[targetInode]
@@ -153,18 +162,22 @@ func (s *linuxSearcher) findProcessPath(targetInode, uid uint32) (string, error)
 			return processPath, nil
 		}
 	}
-	return "", E.New("process of uid(", uid, "), inode(", targetInode, ") not found")
+	return processEntry{}, E.New("process of uid(", uid, "), inode(", targetInode, ") not found")
 }
 
-func buildProcessPaths(uid uint32) (map[uint32]string, error) {
+func buildProcessPaths(uid uint32) (map[uint32]processEntry, error) {
 	files, err := os.ReadDir(pathProc)
 	if err != nil {
 		return nil, err
 	}
 	buffer := make([]byte, syscall.PathMax)
-	processPaths := make(map[uint32]string)
+	processPaths := make(map[uint32]processEntry)
 	for _, file := range files {
 		if !file.IsDir() || !isPid(file.Name()) {
+			continue
+		}
+		pid, err := strconv.ParseUint(file.Name(), 10, 32)
+		if err != nil {
 			continue
 		}
 		info, err := file.Info()
@@ -201,7 +214,7 @@ func buildProcessPaths(uid uint32) (map[uint32]string, error) {
 				continue
 			}
 			if _, loaded := processPaths[inode]; !loaded {
-				processPaths[inode] = exePath
+				processPaths[inode] = processEntry{pid: uint32(pid), path: exePath}
 			}
 		}
 	}

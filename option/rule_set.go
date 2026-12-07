@@ -264,6 +264,7 @@ type DefaultHeadlessRule struct {
 	ProcessName             badoption.Listable[string]                                                  `json:"process_name,omitempty"`
 	ProcessPath             badoption.Listable[string]                                                  `json:"process_path,omitempty"`
 	ProcessPathRegex        badoption.Listable[string]                                                  `json:"process_path_regex,omitempty"`
+	ProcessID               badoption.Listable[uint32]                                                  `json:"process_id,omitempty"`
 	PackageName             badoption.Listable[string]                                                  `json:"package_name,omitempty"`
 	PackageNameRegex        badoption.Listable[string]                                                  `json:"package_name_regex,omitempty"`
 	NetworkType             badoption.Listable[InterfaceType]                                           `json:"network_type,omitempty"`
