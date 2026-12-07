@@ -1,0 +1,10 @@
+# Modifications (GPL-3.0 section 5a)
+
+Base: upstream tag `v1.14.8`, commit `b5576563db0e9cd475f2140d40c269e99dab0085`.
+
+| Date | Files | Change |
+|---|---|---|
+| 2026-12-07 | `option/rule.go`, `option/rule_dns.go`, `option/rule_set.go`, `route/rule/rule_default.go`, `route/rule/rule_dns.go`, `route/rule/rule_headless.go`, `route/rule/rule_set.go`, `route/rule_conds.go`, `common/process/searcher_linux.go`, `route/rule/rule_item_process_id.go` (new), `route/rule/rule_item_process_id_test.go` (new) | `process_id` rule item |
+| 2026-12-07 | `adapter/outbound/manager.go`, `experimental/clashapi/server.go`, `experimental/clashapi/replace_outbound.go` (new) | Replace socks / http outbounds at runtime (`PUT /outbounds/{tag}`) |
+| 2026-12-07 | `.github/workflows/*` | Upstream workflows removed; `ditin.yml` added |
+| 2026-12-07 | `DITIN.md`, `MODIFICATIONS.md` (new) | Notices |
