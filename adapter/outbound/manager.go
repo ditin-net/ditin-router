@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -182,4 +183,48 @@ func (m *Manager) Create(ctx context.Context, router adapter.Router, logger log.
 		m.defaultOutbound = outbound
 	}
 	return nil
+}
+
+// Replace swaps the outbound behind an existing tag while running. Routing looks
+// outbounds up by tag for every new connection, so new connections use the new
+// outbound and open ones keep the old one until they end. Only socks and http
+// outbounds (no lifecycle, nothing to start or close) can be replaced, so a
+// controller can point fixed rules at changing upstream proxies without
+// restarting the TUN inbound.
+func (m *Manager) Replace(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, outboundType string, options any) error {
+	if !replaceableOutbound(outboundType) {
+		return E.New("outbound type is not replaceable: ", outboundType)
+	}
+	outbound, err := m.registry.CreateOutbound(ctx, router, logger, tag, outboundType, options)
+	if err != nil {
+		return err
+	}
+	m.access.Lock()
+	defer m.access.Unlock()
+	old, loaded := m.outboundByTag[tag]
+	if !loaded {
+		return E.New("outbound not found: ", tag)
+	}
+	if !replaceableOutbound(old.Type()) {
+		return E.New("outbound is not replaceable: ", tag)
+	}
+	m.outboundByTag[tag] = outbound
+	for i, it := range m.outbounds {
+		if it == old {
+			m.outbounds[i] = outbound
+		}
+	}
+	for i, it := range m.sortedOutbounds {
+		if it == old {
+			m.sortedOutbounds[i] = outbound
+		}
+	}
+	if m.defaultOutbound == old {
+		m.defaultOutbound = outbound
+	}
+	return nil
+}
+
+func replaceableOutbound(outboundType string) bool {
+	return outboundType == C.TypeSOCKS || outboundType == C.TypeHTTP
 }
