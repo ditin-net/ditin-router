@@ -6,7 +6,6 @@ import (
 	"sync"
 
 	"github.com/sagernet/sing/common"
-	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 
 	mDNS "github.com/miekg/dns"
@@ -216,6 +215,12 @@ func NewFanOutRequest(message *mDNS.Msg, fqdn string, authenticatedData bool) *m
 		Question: []mDNS.Question{question},
 		Compress: true,
 	}
-	request.SetEdns0(buf.UDPBufferSize, false)
+	// Ditin (2026-12-08): carry EDNS only when the original query has it. Some home routers' DNS forwarders
+	// silently drop queries with an OPT record, so always adding one made most system-resolver lookups time
+	// out on those networks; the client resolver would have asked without EDNS. A truncated reply falls
+	// back to TCP in the UDP transport.
+	if opt := message.IsEdns0(); opt != nil {
+		request.SetEdns0(opt.UDPSize(), opt.Do())
+	}
 	return request
 }

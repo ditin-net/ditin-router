@@ -22,7 +22,9 @@ In short:
    searcher records the PID.
 2. `PUT /outbounds/{tag}` on the controller API replaces a `socks` / `http` outbound while
    running, so routing rules can stay fixed while upstream proxies change.
-3. Upstream CI workflows removed; `.github/workflows/ditin.yml` builds and tests the two
+3. The `local` / `dhcp` DNS servers add EDNS to a query only when the original query has it
+   (some home routers drop queries with an OPT record).
+4. Upstream CI workflows removed; `.github/workflows/ditin.yml` builds and tests the two
    platforms we ship (Windows x64, Linux x64).
 
 ## Build

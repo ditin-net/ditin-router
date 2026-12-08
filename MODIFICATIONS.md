@@ -9,3 +9,4 @@ Base: upstream tag `v1.14.8`, commit `b5576563db0e9cd475f2140d40c269e99dab0085`.
 | 2026-12-07 | `experimental/clashapi/replace_outbound.go`, `experimental/clashapi/replace_outbound_test.go` (new) | Replace accepts only type / server / port / username / password; errors do not echo input |
 | 2026-12-07 | `.github/workflows/*` | Upstream workflows removed; `ditin.yml` added |
 | 2026-12-07 | `DITIN.md`, `MODIFICATIONS.md` (new) | Notices |
+| 2026-12-08 | `dns/transport/exchange_strategy.go`, `dns/transport/fanout_request_test.go` (new) | System resolver (`local`, `dhcp`) queries carry EDNS only when the original query has it |
