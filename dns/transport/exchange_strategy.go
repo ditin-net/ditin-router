@@ -218,9 +218,10 @@ func NewFanOutRequest(message *mDNS.Msg, fqdn string, authenticatedData bool) *m
 	// Ditin (2026-12-08): carry EDNS only when the original query has it. Some home routers' DNS forwarders
 	// silently drop queries with an OPT record, so always adding one made most system-resolver lookups time
 	// out on those networks; the client resolver would have asked without EDNS. A truncated reply falls
-	// back to TCP in the UDP transport.
+	// back to TCP in the UDP transport. The advertised size is fixed (DNS flag day 2020) rather than copied,
+	// so a client cannot step it up query by query and reset the shared UDP connection each time.
 	if opt := message.IsEdns0(); opt != nil {
-		request.SetEdns0(opt.UDPSize(), opt.Do())
+		request.SetEdns0(1232, opt.Do())
 	}
 	return request
 }
