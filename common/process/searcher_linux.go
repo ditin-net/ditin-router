@@ -3,15 +3,18 @@
 package process
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
-	"time"
 	"unicode"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -20,27 +23,63 @@ import (
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
-	"github.com/sagernet/sing/contrab/freelru"
-	"github.com/sagernet/sing/contrab/maphash"
 )
 
 const (
 	pathProc = "/proc"
 
-	processPathsAllUsers = ^uint32(0)
+	// ditin: how many processes that recently owned a looked-up socket are checked before /proc is searched.
+	recentOwnerLimit = 8
+	// ditin: how many parents up a socket held by a child is followed.
+	maxClimb = 4
 )
+
+// ditin: number of /proc searches, for tests.
+var fullScans atomic.Uint64
+
+// ditin: the owner of a socket used to be found by reading every fd of every process of the user into a map cached
+// for 1 s. A socket created after the map was built is never in it, so that read (thousands of fds on a desktop with
+// a browser open, tens of ms) ran for almost every new connection and DNS query. Now the processes that recently
+// owned a looked-up socket are checked first (a browser, a DNS resolver), then /proc newest first (a new connection
+// of a process not seen yet usually comes from a process that started recently), stopping at the first match.
+
+// recentOwners: processes that recently owned a looked-up socket, most recent first.
+type recentOwners struct {
+	mu   sync.Mutex
+	pids []uint32
+}
+
+func (r *recentOwners) touch(pid uint32) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if i := slices.Index(r.pids, pid); i >= 0 {
+		r.pids = slices.Delete(r.pids, i, i+1)
+	}
+	r.pids = slices.Insert(r.pids, 0, pid)
+	if len(r.pids) > recentOwnerLimit {
+		r.pids = r.pids[:recentOwnerLimit]
+	}
+}
+
+func (r *recentOwners) reset() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pids = nil
+}
+
+func (r *recentOwners) list() []uint32 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.pids)
+}
 
 var _ Searcher = (*linuxSearcher)(nil)
 
 type linuxSearcher struct {
-	logger           log.ContextLogger
-	packageManager   tun.PackageManager
-	diagConns        [4]*socketDiagConn
-	processPathCache *freelru.Cache[uint32, *uidProcessPaths]
-}
-
-type uidProcessPaths struct {
-	entries map[uint32]processEntry
+	logger         log.ContextLogger
+	packageManager tun.PackageManager
+	diagConns      [4]*socketDiagConn
+	recent         recentOwners
 }
 
 type processEntry struct {
@@ -49,12 +88,9 @@ type processEntry struct {
 }
 
 func NewSearcher(config Config) (Searcher, error) {
-	processPathCache := common.Must1(freelru.New[uint32, *uidProcessPaths](64, maphash.NewHasher[uint32]().Hash32, true))
-	processPathCache.SetLifetime(time.Second)
 	searcher := &linuxSearcher{
-		logger:           config.Logger,
-		packageManager:   config.PackageManager,
-		processPathCache: processPathCache,
+		logger:         config.Logger,
+		packageManager: config.PackageManager,
 	}
 	for _, family := range []uint8{syscall.AF_INET, syscall.AF_INET6} {
 		for _, protocol := range []uint8{syscall.IPPROTO_TCP, syscall.IPPROTO_UDP} {
@@ -69,7 +105,7 @@ func NewSearcher(config Config) (Searcher, error) {
 }
 
 func (s *linuxSearcher) ResetCache() {
-	s.processPathCache.Purge()
+	s.recent.reset()
 }
 
 func (s *linuxSearcher) Close() error {
@@ -139,112 +175,160 @@ func (s *linuxSearcher) resolveSocketByNetlink(network string, source netip.Addr
 
 // The socket keeps the uid it was created with, while /proc reflects the
 // current uid of the process, so a socket created before a privilege drop
-// only appears under a scan of all users. On Android, netd chowns the DNS
+// only appears under a search of all users. On Android, netd chowns the DNS
 // sockets it opens on behalf of an app to the app's uid.
 func (s *linuxSearcher) findProcessPath(targetInode, uid uint32) (processEntry, error) {
-	scanUIDs := []uint32{uid}
-	if !C.IsAndroid {
-		scanUIDs = append(scanUIDs, processPathsAllUsers)
+	sameUser := func(processUID uint32) bool { return processUID == uid }
+	if entry, found := findInProcesses(s.recent.list(), targetInode, sameUser); found {
+		s.recent.touch(entry.pid)
+		return entry, nil
 	}
-	for _, scanUID := range scanUIDs {
-		if cached, ok := s.processPathCache.Get(scanUID); ok {
-			if processPath, found := cached.entries[targetInode]; found {
-				return processPath, nil
-			}
-		}
-		processPaths, err := buildProcessPaths(scanUID)
-		if err != nil {
-			return processEntry{}, err
-		}
-		s.processPathCache.Add(scanUID, &uidProcessPaths{entries: processPaths})
-		processPath, found := processPaths[targetInode]
-		if found {
-			return processPath, nil
+	dir, err := os.Open(pathProc)
+	if err != nil {
+		return processEntry{}, err
+	}
+	names, err := dir.Readdirnames(-1)
+	dir.Close()
+	if err != nil {
+		return processEntry{}, err
+	}
+	pids := pidsNewestFirst(names)
+	filters := []func(uint32) bool{sameUser}
+	if !C.IsAndroid {
+		filters = append(filters, func(processUID uint32) bool { return processUID != uid })
+	}
+	for _, filter := range filters {
+		fullScans.Add(1)
+		if entry, found := findInProcesses(pids, targetInode, filter); found {
+			s.recent.touch(entry.pid)
+			return entry, nil
 		}
 	}
 	return processEntry{}, E.New("process of uid(", uid, "), inode(", targetInode, ") not found")
 }
 
-func buildProcessPaths(uid uint32) (map[uint32]processEntry, error) {
-	files, err := os.ReadDir(pathProc)
-	if err != nil {
-		return nil, err
+func pidsNewestFirst(names []string) []uint32 {
+	pids := make([]uint32, 0, len(names))
+	for _, name := range names {
+		if !isPid(name) {
+			continue
+		}
+		pid, err := strconv.ParseUint(name, 10, 32)
+		if err != nil {
+			continue
+		}
+		pids = append(pids, uint32(pid))
 	}
+	slices.SortFunc(pids, func(a, b uint32) int { return cmp.Compare(b, a) })
+	return pids
+}
+
+// findInProcesses: the first of pids whose uid passes filter that holds the socket. Between fork and exec a child
+// holds every fd of its parent and has the higher pid, so the search moves up to the parent while the parent (same
+// filter) also holds the socket: a socket shared by a parent and its children belongs to the parent, as the old
+// search (/proc in name order) usually gave. Up to maxClimb levels; never pid 1.
+func findInProcesses(pids []uint32, targetInode uint32, filter func(uint32) bool) (processEntry, bool) {
+	if len(pids) == 0 {
+		return processEntry{}, false
+	}
+	target := "socket:[" + strconv.FormatUint(uint64(targetInode), 10) + "]"
 	buffer := make([]byte, syscall.PathMax)
-	processPaths := make(map[uint32]processEntry)
-	for _, file := range files {
-		if !file.IsDir() || !isPid(file.Name()) {
+	for _, pid := range pids {
+		entry, found := holder(pid, target, filter, buffer)
+		if !found {
 			continue
 		}
-		pid, err := strconv.ParseUint(file.Name(), 10, 32)
-		if err != nil {
-			continue
-		}
-		info, err := file.Info()
-		if err != nil {
-			if isIgnorableProcError(err) {
-				continue
-			}
-			return nil, err
-		}
-		if uid != processPathsAllUsers && info.Sys().(*syscall.Stat_t).Uid != uid {
-			continue
-		}
-		processPath := filepath.Join(pathProc, file.Name())
-		fdPath := filepath.Join(processPath, "fd")
-		exePath, err := os.Readlink(filepath.Join(processPath, "exe"))
-		if err != nil {
-			if isIgnorableProcError(err) {
-				continue
-			}
-			return nil, err
-		}
-		exePath = strings.TrimSuffix(exePath, " (deleted)")
-		fds, err := os.ReadDir(fdPath)
-		if err != nil {
-			continue
-		}
-		for _, fd := range fds {
-			n, err := syscall.Readlink(filepath.Join(fdPath, fd.Name()), buffer)
+		// a holder that has exited before its parent could be read (a forked child that only _exit()s) is not
+		// returned: the next pid is tried
+		gone := false
+		for range maxClimb {
+			ppid, err := parentPid(entry.pid)
 			if err != nil {
-				continue
+				gone = true
+				break
 			}
-			inode, ok := parseSocketInode(buffer[:n])
-			if !ok {
-				continue
+			if ppid <= 1 {
+				break
 			}
-			if _, loaded := processPaths[inode]; !loaded {
-				processPaths[inode] = processEntry{pid: uint32(pid), path: exePath}
+			parent, found := holder(ppid, target, filter, buffer)
+			if !found {
+				break
 			}
+			entry = parent
 		}
+		if gone {
+			continue
+		}
+		return entry, true
 	}
-	return processPaths, nil
+	return processEntry{}, false
 }
 
-func isIgnorableProcError(err error) bool {
-	return os.IsNotExist(err) || os.IsPermission(err)
+// holder: pid (uid passes filter) holds the socket. exe is read before and after the fds: a child that execs in
+// between would report the program it is starting.
+func holder(pid uint32, target string, filter func(uint32) bool, buffer []byte) (processEntry, bool) {
+	processPath := filepath.Join(pathProc, strconv.FormatUint(uint64(pid), 10))
+	var stat syscall.Stat_t
+	if syscall.Stat(processPath, &stat) != nil || !filter(stat.Uid) {
+		return processEntry{}, false
+	}
+	exePath := filepath.Join(processPath, "exe")
+	before, err := os.Readlink(exePath)
+	if err != nil {
+		return processEntry{}, false
+	}
+	if !holdsSocket(filepath.Join(processPath, "fd"), target, buffer) {
+		return processEntry{}, false
+	}
+	after, err := os.Readlink(exePath)
+	if err != nil || after != before {
+		return processEntry{}, false
+	}
+	return processEntry{pid: pid, path: strings.TrimSuffix(after, " (deleted)")}, true
 }
 
-func parseSocketInode(link []byte) (uint32, bool) {
-	const socketPrefix = "socket:["
-	if len(link) <= len(socketPrefix) || string(link[:len(socketPrefix)]) != socketPrefix || link[len(link)-1] != ']' {
-		return 0, false
+func holdsSocket(fdPath, target string, buffer []byte) bool {
+	dir, err := os.Open(fdPath)
+	if err != nil {
+		return false
 	}
-	var inode uint64
-	for _, char := range link[len(socketPrefix) : len(link)-1] {
-		if char < '0' || char > '9' {
-			return 0, false
-		}
-		inode = inode*10 + uint64(char-'0')
-		if inode > uint64(^uint32(0)) {
-			return 0, false
+	names, err := dir.Readdirnames(-1)
+	dir.Close()
+	if err != nil {
+		return false
+	}
+	for _, name := range names {
+		n, err := syscall.Readlink(fdPath+"/"+name, buffer)
+		if err == nil && string(buffer[:n]) == target {
+			return true
 		}
 	}
-	return uint32(inode), true
+	return false
 }
 
 func isPid(s string) bool {
 	return strings.IndexFunc(s, func(r rune) bool {
 		return !unicode.IsDigit(r)
 	}) == -1
+}
+
+// parentPid (ditin): PPid from /proc/<pid>/stat (field 4; the name in field 2 may contain spaces and ')').
+func parentPid(pid uint32) (uint32, error) {
+	data, err := os.ReadFile(filepath.Join(pathProc, strconv.FormatUint(uint64(pid), 10), "stat"))
+	if err != nil {
+		return 0, err
+	}
+	i := strings.LastIndexByte(string(data), ')')
+	if i < 0 {
+		return 0, E.New("bad stat of pid ", pid)
+	}
+	fields := strings.Fields(string(data[i+1:]))
+	if len(fields) < 2 {
+		return 0, E.New("bad stat of pid ", pid)
+	}
+	ppid, err := strconv.ParseUint(fields[1], 10, 32)
+	if err != nil {
+		return 0, err
+	}
+	return uint32(ppid), nil
 }

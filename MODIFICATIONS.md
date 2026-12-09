@@ -14,3 +14,4 @@ Base: upstream tag `v1.14.8`, commit `b5576563db0e9cd475f2140d40c269e99dab0085`.
 | 2026-12-09 | `dns/client.go`, `dns/client_lookup_test.go` (new) | `Lookup` returns once one address family has answers and the other has not answered within 50 ms (AAAA) / 1 s (A); unanswered families are remembered for 1 minute |
 | 2026-12-09 | `dns/transport/local/systemconfig/source_windows.go` | Windows `local` server uses the default interface's DNS servers (all adapters only when it has none) |
 | 2026-12-09 | `.github/workflows/ditin.yml` | Tests also run `./dns/` |
+| 2026-12-10 | `common/process/searcher_linux.go`, `common/process/searcher_linux_recent_test.go` (new) | Linux process search: recent socket owners first, then `/proc` newest pid first, stopping at the first holder (moving up to a parent that holds the same socket; `exe` read before and after the fds); replaces the per-uid inode map rebuilt for almost every new connection |
