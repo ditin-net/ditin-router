@@ -100,7 +100,8 @@ func (s *Source) readConfig() *Config {
 		return config
 	}
 	var dnsAddresses []struct {
-		ifName string
+		ifName  string
+		ifIndex uint32
 		netip.Addr
 	}
 	for _, address := range addresses {
@@ -136,24 +137,45 @@ func (s *Source) readConfig() *Config {
 				continue
 			}
 			dnsAddresses = append(dnsAddresses, struct {
-				ifName string
+				ifName  string
+				ifIndex uint32
 				netip.Addr
-			}{ifName: windows.UTF16PtrToString(address.FriendlyName), Addr: dnsServerAddr})
+			}{ifName: windows.UTF16PtrToString(address.FriendlyName), ifIndex: address.IfIndex, Addr: dnsServerAddr})
 		}
 	}
 	var myInterfaces []string
+	var defaultInterface *control.Interface
 	if s.interfaceMonitor != nil {
 		myInterfaces = s.interfaceMonitor.MyInterfaces()
+		defaultInterface = s.interfaceMonitor.DefaultInterface()
 	}
-	var servers []M.Socksaddr
+	var servers, primaryServers []M.Socksaddr
 	for _, address := range dnsAddresses {
 		if slices.Contains(myInterfaces, address.ifName) {
 			continue
 		}
-		servers = append(servers, M.SocksaddrFrom(address.Addr, 53))
+		server := M.SocksaddrFrom(address.Addr, 53)
+		servers = append(servers, server)
+		if defaultInterface != nil && isDefaultInterface(defaultInterface, address.ifIndex, address.ifName) {
+			primaryServers = append(primaryServers, server)
+		}
+	}
+	// ditin: queries leave through the default interface (auto_detect_interface binds the
+	// dialer to it), so servers learned from other adapters (a VPN, a virtual switch) are
+	// usually unreachable that way and each one costs a full timeout. Use the default
+	// interface's own servers; fall back to every adapter when it has none.
+	if len(primaryServers) > 0 {
+		servers = primaryServers
 	}
 	config.Servers = common.Uniq(servers)
 	return config
+}
+
+func isDefaultInterface(defaultInterface *control.Interface, ifIndex uint32, ifName string) bool {
+	if defaultInterface.Index != 0 && ifIndex != 0 {
+		return uint32(defaultInterface.Index) == ifIndex
+	}
+	return defaultInterface.Name == ifName
 }
 
 func adapterAddresses() ([]*windows.IpAdapterAddresses, error) {

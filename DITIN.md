@@ -24,7 +24,15 @@ In short:
    running, so routing rules can stay fixed while upstream proxies change.
 3. The `local` / `dhcp` DNS servers add EDNS to a query only when the original query has it
    (some home routers drop queries with an OPT record).
-4. Upstream CI workflows removed; `.github/workflows/ditin.yml` builds and tests the two
+4. Address lookups (`dns.Client.Lookup`) wait at most 50 ms for AAAA once A has answers
+   (RFC 8305 Resolution Delay) and at most 1 s for A once AAAA has answers; a family left
+   unanswered is not waited for again for the same name for 1 minute. The Windows `local`
+   server uses only the DNS servers of the monitor's default interface (some home routers never
+   answer AAAA; a VPN's DNS server is not reachable through the default interface). Limits:
+   `Router.lookupWithRules` (non-legacy DNS rules) still waits for both families; with
+   `route.default_interface` set, or a default interface without a gateway (some built-in
+   Windows VPNs), DNS servers may not match the dialer's interface.
+5. Upstream CI workflows removed; `.github/workflows/ditin.yml` builds and tests the two
    platforms we ship (Windows x64, Linux x64).
 
 ## Build

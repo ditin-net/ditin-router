@@ -26,7 +26,7 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Test changed packages
-        run: go test -tags with_gvisor,with_clash_api ./route/rule/ ./common/process/ ./adapter/outbound/ ./experimental/clashapi/
+        run: go test -tags with_gvisor,with_clash_api ./route/rule/ ./common/process/ ./adapter/outbound/ ./experimental/clashapi/ ./dns/
       - name: Build
         run: |
           ver="$(git describe --tags --always)"

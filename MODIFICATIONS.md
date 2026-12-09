@@ -11,3 +11,6 @@ Base: upstream tag `v1.14.8`, commit `b5576563db0e9cd475f2140d40c269e99dab0085`.
 | 2026-12-07 | `DITIN.md`, `MODIFICATIONS.md` (new) | Notices |
 | 2026-12-08 | `dns/transport/exchange_strategy.go`, `dns/transport/fanout_request_test.go` (new) | System resolver (`local`, `dhcp`) queries carry EDNS only when the original query has it |
 | 2026-12-09 | `dns/transport/exchange_strategy.go`, `dns/transport/fanout_request_test.go` | That EDNS advertises a fixed 1232-byte size and no client options |
+| 2026-12-09 | `dns/client.go`, `dns/client_lookup_test.go` (new) | `Lookup` returns once one address family has answers and the other has not answered within 50 ms (AAAA) / 1 s (A); unanswered families are remembered for 1 minute |
+| 2026-12-09 | `dns/transport/local/systemconfig/source_windows.go` | Windows `local` server uses the default interface's DNS servers (all adapters only when it has none) |
+| 2026-12-09 | `.github/workflows/ditin.yml` | Tests also run `./dns/` |

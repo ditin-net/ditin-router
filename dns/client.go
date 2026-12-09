@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -17,7 +18,6 @@ import (
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
-	"github.com/sagernet/sing/common/task"
 	"github.com/sagernet/sing/contrab/freelru"
 	"github.com/sagernet/sing/contrab/maphash"
 	"github.com/sagernet/sing/service"
@@ -49,6 +49,7 @@ type Client struct {
 	networkManager    adapter.NetworkManager
 	logger            logger.ContextLogger
 	cache             *freelru.Cache[dnsCacheKey, *dns.Msg]
+	silentFamilies    silentFamilies
 	cacheLock         compatible.Map[dnsExchangeKey, chan struct{}]
 	backgroundRefresh compatible.Map[dnsCacheKey, struct{}]
 }
@@ -471,33 +472,146 @@ func (c *Client) Lookup(ctx context.Context, transport adapter.DNSTransport, dom
 	case C.DomainStrategyIPv6Only:
 		return c.lookupToExchange(ctx, transport, dnsName, dns.TypeAAAA, lookupOptions, responseChecker)
 	}
-	var response4 []netip.Addr
-	var response6 []netip.Addr
-	var group task.Group
-	group.Append("exchange4", func(ctx context.Context) error {
-		response, err := c.lookupToExchange(ctx, transport, dnsName, dns.TypeA, lookupOptions, responseChecker)
-		if err != nil {
-			return err
-		}
-		response4 = response
-		return nil
-	})
-	group.Append("exchange6", func(ctx context.Context) error {
-		response, err := c.lookupToExchange(ctx, transport, dnsName, dns.TypeAAAA, lookupOptions, responseChecker)
-		if err != nil {
-			return err
-		}
-		response6 = response
-		return nil
-	})
-	err := group.Run(ctx)
+	// ditin: some home routers never answer AAAA queries, which made every lookup of an
+	// uncached name wait for the whole DNS timeout. Once one family has answers, wait only a
+	// short delay for the other (RFC 8305 section 3), and none at all for a family that went
+	// unanswered for this name recently (it is still asked, and waited for when the other
+	// family has no addresses).
+	response4, response6, err := c.lookupFamilies(ctx, transport, dnsName, lookupOptions, responseChecker)
 	if len(response4) == 0 && len(response6) == 0 {
 		return nil, err
 	}
 	return sortAddresses(response4, response6, strategy), nil
 }
 
+const (
+	// lookupResolutionDelay is the "Resolution Delay" recommended by RFC 8305 section 3: how long
+	// to wait for AAAA once A has answers.
+	lookupResolutionDelay = 50 * time.Millisecond
+	// lookupIPv4Delay is how long to wait for A once AAAA has answers: IPv6 may not be routable
+	// from this machine, so A is given longer.
+	lookupIPv4Delay = time.Second
+	// silentFamilyTTL is how long a family that went unanswered is not waited for (same name).
+	silentFamilyTTL = time.Minute
+)
+
+// lookupFamilies asks A and AAAA in parallel. A family still unanswered when the delay after
+// the other family's answers runs out is abandoned and remembered as silent.
+func (c *Client) lookupFamilies(ctx context.Context, transport adapter.DNSTransport, dnsName string, options adapter.DNSQueryOptions, responseChecker func(response *dns.Msg) bool) ([]netip.Addr, []netip.Addr, error) {
+	silent4 := c.silentFamilies.has(transport.Tag(), dnsName, dns.TypeA)
+	silent6 := c.silentFamilies.has(transport.Tag(), dnsName, dns.TypeAAAA)
+	type lookupResult struct {
+		qType     uint16
+		addresses []netip.Addr
+		err       error
+	}
+	lookupCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	results := make(chan lookupResult, 2)
+	pending := 2
+	for _, qType := range []uint16{dns.TypeA, dns.TypeAAAA} {
+		go func() {
+			addresses, err := c.lookupToExchange(lookupCtx, transport, dnsName, qType, options, responseChecker)
+			results <- lookupResult{qType, addresses, err}
+		}()
+	}
+	var response4 []netip.Addr
+	var response6 []netip.Addr
+	var err error
+	var resolutionDelay <-chan time.Time
+	var answered4, answered6 bool
+	for pending > 0 {
+		select {
+		case result := <-results:
+			pending--
+			name := "exchange6"
+			if result.qType == dns.TypeA {
+				name = "exchange4"
+				response4, answered4 = result.addresses, true
+				if silent4 && result.err == nil {
+					c.silentFamilies.forget(transport.Tag(), dnsName, dns.TypeA)
+				}
+			} else {
+				response6, answered6 = result.addresses, true
+				if silent6 && result.err == nil {
+					c.silentFamilies.forget(transport.Tag(), dnsName, dns.TypeAAAA)
+				}
+			}
+			if result.err != nil {
+				err = E.Errors(err, E.Cause(result.err, name))
+			}
+			if pending > 0 && len(result.addresses) > 0 && (!answered4 && silent4 || !answered6 && silent6) {
+				return response4, response6, err
+			}
+			if pending > 0 && resolutionDelay == nil && len(result.addresses) > 0 {
+				delay := lookupResolutionDelay
+				if result.qType == dns.TypeAAAA {
+					delay = lookupIPv4Delay
+				}
+				timer := time.NewTimer(delay)
+				defer timer.Stop()
+				resolutionDelay = timer.C
+			}
+		case <-resolutionDelay:
+			if !answered4 {
+				c.silentFamilies.add(transport.Tag(), dnsName, dns.TypeA)
+			}
+			if !answered6 {
+				c.silentFamilies.add(transport.Tag(), dnsName, dns.TypeAAAA)
+			}
+			return response4, response6, err
+		}
+	}
+	return response4, response6, err
+}
+
+type silentFamilyKey struct {
+	transportTag string
+	name         string
+	qType        uint16
+}
+
+// silentFamilies remembers, for silentFamilyTTL, address families that went unanswered.
+type silentFamilies struct {
+	access sync.Mutex
+	until  map[silentFamilyKey]time.Time
+}
+
+func (s *silentFamilies) has(transportTag string, name string, qType uint16) bool {
+	key := silentFamilyKey{transportTag, name, qType}
+	s.access.Lock()
+	defer s.access.Unlock()
+	until, loaded := s.until[key]
+	if loaded && time.Now().After(until) {
+		delete(s.until, key)
+		return false
+	}
+	return loaded
+}
+
+func (s *silentFamilies) add(transportTag string, name string, qType uint16) {
+	s.access.Lock()
+	defer s.access.Unlock()
+	if s.until == nil || len(s.until) >= 4096 {
+		s.until = make(map[silentFamilyKey]time.Time)
+	}
+	s.until[silentFamilyKey{transportTag, name, qType}] = time.Now().Add(silentFamilyTTL)
+}
+
+func (s *silentFamilies) forget(transportTag string, name string, qType uint16) {
+	s.access.Lock()
+	defer s.access.Unlock()
+	delete(s.until, silentFamilyKey{transportTag, name, qType})
+}
+
+func (s *silentFamilies) clear() {
+	s.access.Lock()
+	defer s.access.Unlock()
+	s.until = nil
+}
+
 func (c *Client) ClearCache() {
+	c.silentFamilies.clear()
 	if c.cache != nil {
 		c.cache.Purge()
 	}
